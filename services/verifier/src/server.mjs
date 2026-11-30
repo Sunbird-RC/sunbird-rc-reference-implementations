@@ -16,11 +16,20 @@ import { oid4vcClient } from './core/oid4vc-client.mjs';
 import { loadAlgorithmPolicy } from './core/algorithms.mjs';
 import { buildDcqlQuery, expectedClaimNames, ISSUER_CLAIM } from './core/dcql.mjs';
 import { evaluateChecks } from './core/checks.mjs';
-import { resolveTrustPolicy } from './core/trust.mjs';
+import { buildPresentationDefinition, pexClaims } from './core/pex.mjs';
+import { resolveTrustPolicy, issuersFor } from './core/trust.mjs';
 import { credentialStatusChecker } from './core/credential-status.mjs';
 import { assertExactClaims } from './core/claim-policy.mjs';
 import { sessionStore } from './core/sessions.mjs';
-import { ageCredentialRequest, decideAge, AGE_CLAIM } from './domains/age/index.mjs';
+import { recentChecks, SITES } from './core/recent.mjs';
+import {
+  ageCredentialRequest,
+  ageClaim,
+  decideAge,
+  parseThreshold,
+  DEFAULT_THRESHOLD,
+  SUPPORTED_THRESHOLDS,
+} from './domains/age/index.mjs';
 import {
   agricultureCredentialRequests,
   decideFarmCredit,
@@ -41,6 +50,24 @@ import QRCode from 'qrcode-svg';
 const PORT = Number(process.env.PORT || 4300);
 const PUBLIC_URL = (process.env.PUBLIC_URL || 'http://localhost').replace(/\/+$/, '');
 const AGE_VCT = process.env.AGE_VCT || `${PUBLIC_URL}/vct/age-verification-credential`;
+// The W3C type of the same credential issued as ldp_vc, for Inji-based wallets.
+// oid4vc-service types an ldp_vc ['VerifiableCredential', <schema name>].
+const AGE_CREDENTIAL_TYPE = process.env.AGE_CREDENTIAL_TYPE || 'Age Verification Credential';
+// The credential's name in the trust allowlist, to publish only the issuers
+// that can vouch for age.
+const AGE_CREDENTIAL_NAME = process.env.AGE_CREDENTIAL_NAME || 'Age Verification Credential';
+
+/**
+ * Which query language a holder's wallet speaks, by wallet family.
+ *
+ *   openid — DCQL over SD-JWT VC (Paradym, walt.id and other OpenID4VP 1.0 wallets)
+ *   inji   — Presentation Exchange over ldp_vc (Inji Wallet, apps embedding the Inji SDK)
+ *
+ * Chosen per session by the relying party's page (?wallet=inji), because the
+ * request has to be built before any wallet has seen it.
+ */
+const WALLET_QUERY = { openid: 'dcql', inji: 'pex' };
+const DEFAULT_WALLET = 'openid';
 const FARMER_VCT = process.env.FARMER_VCT || `${PUBLIC_URL}/vct/farmer-identity-credential`;
 const LAND_VCT = process.env.LAND_VCT || `${PUBLIC_URL}/vct/land-ownership-credential`;
 const SCHOOL_VCT = process.env.SCHOOL_VCT || `${PUBLIC_URL}/vct/school-record-credential`;
@@ -115,6 +142,8 @@ const signers = {
 // has, and the readiness probe must not start failing on an optional service.
 const oid4vc = signers.age;
 const sessions = sessionStore({ ttlSeconds: SESSION_TTL_SECONDS });
+// The anonymous list /try/ shows. In memory and bounded; see core/recent.mjs.
+const recent = recentChecks();
 
 // Resolved once, at boot, before the listener opens — see the bottom of this
 // file. Deliberately allowed to throw: a verifier that cannot tell which issuers
@@ -272,10 +301,14 @@ const agricultureRequestedClaims = () => {
 const USE_CASES = {
   age: {
     signer: 'age',
-    requests: () => [ageCredentialRequest({ vct: AGE_VCT })],
-    describe: () => `requesting ${AGE_CLAIM} only`,
-    requestedClaims: () => [AGE_CLAIM],
-    decide: (verified, session) => decideAge(verified[session.requests[0].id]),
+    // The threshold is chosen per session (POST /age/sessions?threshold=16) and
+    // recorded on it, so the decision reads the rule the request was built for.
+    requests: ({ threshold = DEFAULT_THRESHOLD } = {}) => [
+      ageCredentialRequest({ vct: AGE_VCT, credentialType: AGE_CREDENTIAL_TYPE, threshold }),
+    ],
+    describe: ({ threshold = DEFAULT_THRESHOLD } = {}) => `requesting ${ageClaim(threshold)} only`,
+    requestedClaims: ({ threshold = DEFAULT_THRESHOLD } = {}) => [ageClaim(threshold)],
+    decide: (verified, session) => decideAge(verified[session.requests[0].id], session.threshold),
     respond: (outcome, { status, issuer, verified, session }) => ({
       state: 'decided',
       decision: outcome.decision,
@@ -284,13 +317,24 @@ const USE_CASES = {
       issuer,
       // The claim the holder chose to disclose, and nothing else. holderDid is
       // available upstream and deliberately not surfaced or logged.
-      disclosed: { [AGE_CLAIM]: verified[session.requests[0].id][AGE_CLAIM] },
+      threshold: session.threshold,
+      disclosed: {
+        [ageClaim(session.threshold)]: verified[session.requests[0].id][ageClaim(session.threshold)],
+      },
     }),
     policy: () => ({
       credentialType: AGE_VCT,
-      requestedClaims: [AGE_CLAIM],
+      // The default request. Any of `thresholds` may be asked for instead.
+      requestedClaims: [ageClaim(DEFAULT_THRESHOLD)],
+      thresholds: SUPPORTED_THRESHOLDS,
+      defaultThreshold: DEFAULT_THRESHOLD,
+      // The ldp_vc type an Inji-based wallet is asked for, and the wallet families served.
+      credentialTypeLdp: AGE_CREDENTIAL_TYPE,
+      wallets: Object.keys(WALLET_QUERY),
       protocolClaims: [ISSUER_CLAIM],
-      trustedIssuers: trust.issuers.map((i) => i.name),
+      // Only the issuers that can vouch for age: listing the bank's and the
+      // schools' issuers here read as if any of them could.
+      trustedIssuers: issuersFor(trust.issuers, AGE_CREDENTIAL_NAME).map((i) => i.name),
       approvedAlgorithms: algPolicy.approved,
     }),
   },
@@ -404,17 +448,21 @@ const USE_CASE_PREFIX = `(?:/(?:${Object.keys(USE_CASES).join('|')}))?`;
 const CANCEL_PATH = new RegExp(`^${USE_CASE_PREFIX}/sessions/([A-Za-z0-9_-]+)/cancel$`);
 const READ_PATH = new RegExp(`^${USE_CASE_PREFIX}/sessions/([A-Za-z0-9_-]+)$`);
 
-async function createSession(useCaseName = 'age') {
+async function createSession(useCaseName = 'age', options = {}) {
   const useCase = USE_CASES[useCaseName];
   if (!useCase) throw new Error(`unknown use case ${useCaseName}`);
 
-  const requests = useCase.requests();
+  const requests = useCase.requests(options);
+  const queryMode = WALLET_QUERY[options.wallet || DEFAULT_WALLET];
   // The purpose the wallet shows the holder before they consent, taken from the
   // use case rather than written here: the string a learner reads has to be the
   // same one the portal's /policy endpoint publishes, or the consent screen and
   // the published policy could disagree about why the data was wanted.
-  const query = buildDcqlQuery(requests, { purpose: useCase.purpose?.() });
-  const vp = await signers[useCase.signer].createRequest(query);
+  const purpose = useCase.purpose?.();
+  const vp =
+    queryMode === 'pex'
+      ? await signers[useCase.signer].createPresentationRequest(buildPresentationDefinition(requests, { purpose }))
+      : await signers[useCase.signer].createRequest(buildDcqlQuery(requests, { purpose }));
 
   const session = sessions.create({
     id: vp.transaction_id,
@@ -423,12 +471,21 @@ async function createSession(useCaseName = 'age') {
     // instance that created it, so reading it from the other one is a 404 the
     // page would render as "expired".
     signer: useCase.signer,
+    // Undefined for every use case but Age, which reads it in decide/respond.
+    threshold: options.threshold,
+    // Which demo site asked (/try/ social or shop, or the verifier page), for the
+    // anonymous recent-checks list. Age only.
+    site: options.site,
+    // Which query check the result must carry, and whether its claims need
+    // mapping from the PEX shape before the shared checks run.
+    queryMode,
     // One entry per credential the request asks for. Age has exactly one, which
     // is why its behaviour is unchanged by this becoming a list.
     requests: requests.map((request) => ({
       id: request.id,
       role: request.role,
       expectedClaims: expectedClaimNames(request),
+      credentialType: request.credentialType,
       // Carried into the session, or the status check silently does not happen: the
       // decision reads the session's copy of the request, not the one the query was built
       // from, and a field dropped here is a check that looks configured and never runs.
@@ -437,9 +494,9 @@ async function createSession(useCaseName = 'age') {
     qrData: vp.qr_data,
   });
 
-  console.log(`[verifier] session ${session.id} created (${useCaseName}); ${useCase.describe()}`);
+  console.log(`[verifier] session ${session.id} created (${useCaseName}); ${useCase.describe(options)}`);
 
-  const requestedClaims = useCase.requestedClaims();
+  const requestedClaims = useCase.requestedClaims(options);
 
   return {
     status: 201,
@@ -504,7 +561,7 @@ async function readSession(sessionId) {
 
   // 1. Cryptographic verification, upstream. Nothing below runs until this
   //    passes — including, and especially, the domain decision.
-  const verification = evaluateChecks(status);
+  const verification = evaluateChecks(status, { query: session.queryMode || 'dcql' });
   if (!verification.ok) {
     if (verification.reason === 'pending') {
       // qrData travels with the waiting state so a client that has only a
@@ -559,7 +616,17 @@ async function readSession(sessionId) {
   const verified = {};
   const issuerNames = [];
   for (const request of session.requests) {
-    const claims = status.claims?.[request.id];
+    let claims = status.claims?.[request.id];
+    if (claims && typeof claims === 'object' && session.queryMode === 'pex') {
+      // An ldp_vc answer carries its issuer and type as credential-level fields;
+      // map them onto the DCQL shape so steps 2-4 below run unchanged.
+      try {
+        claims = pexClaims(claims, request);
+      } catch (err) {
+        console.log(`[verifier] session ${sessionId} rejected: ${err.message}`);
+        return reject(err.message);
+      }
+    }
     if (!claims || typeof claims !== 'object') {
       return reject(
         session.requests.length > 1
@@ -672,6 +739,9 @@ const server = createServer(async (req, res) => {
     // it will give, so a demo can prove the request is minimal and the rule fixed
     // rather than taking a page's word for it. `/policy` without a prefix stays
     // the Age one: it is a published surface Iteration 01 was accepted on.
+    if (req.method === 'GET' && (path === '/recent' || path === '/age/recent')) {
+      return send(200, { checks: recent.list() });
+    }
     if (req.method === 'GET' && (path === '/policy' || path === '/age/policy')) {
       return send(200, USE_CASES.age.policy());
     }
@@ -681,7 +751,22 @@ const server = createServer(async (req, res) => {
     }
     // POST /sessions stays the Age one, for the same reason.
     if (req.method === 'POST' && (path === '/sessions' || path === '/age/sessions')) {
-      const result = await createSession('age');
+      let threshold;
+      try {
+        threshold = parseThreshold(url.searchParams.get('threshold'));
+      } catch (err) {
+        if (err.code !== 'UNSUPPORTED_THRESHOLD') throw err;
+        return send(400, { error: 'unsupported_threshold', supported: SUPPORTED_THRESHOLDS });
+      }
+      const wallet = url.searchParams.get('wallet') || DEFAULT_WALLET;
+      if (!WALLET_QUERY[wallet]) {
+        return send(400, { error: 'unsupported_wallet', supported: Object.keys(WALLET_QUERY) });
+      }
+      const site = url.searchParams.get('site') || 'verifier';
+      if (!SITES.includes(site)) {
+        return send(400, { error: 'unsupported_site', supported: SITES });
+      }
+      const result = await createSession('age', { threshold, wallet, site });
       return send(result.status, result.body);
     }
     if (req.method === 'POST' && path.endsWith('/sessions')) {
@@ -696,12 +781,16 @@ const server = createServer(async (req, res) => {
       const id = cancelMatch[1];
       if (!sessions.get(id)) return send(404, { state: 'expired' });
       abandoned.add(id);
+      const cancelled = sessions.get(id);
+      if (cancelled?.useCase === 'age') recent.record(id, cancelled, { state: 'cancelled' });
       console.log(`[verifier] session ${id} cancelled by the verifier; no decision will be reported`);
       return send(200, { state: 'cancelled' });
     }
     const match = READ_PATH.exec(path);
     if (req.method === 'GET' && match) {
+      const session = sessions.get(match[1]);
       const result = await readSession(match[1]);
+      if (session?.useCase === 'age') recent.record(match[1], session, result.body);
       return send(result.status, result.body);
     }
     return send(404, { error: 'not_found' });

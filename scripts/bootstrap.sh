@@ -302,7 +302,8 @@ print(json.dumps({
     # appears in issuer metadata.
     "oid4vciConfig": {
         "oid4vciEnabled": True,
-        "oid4vciFormats": ["vc+sd-jwt"],
+        # Per credential; SD-JWT only unless the spec says otherwise.
+        "oid4vciFormats": spec.get("formats", ["vc+sd-jwt"]),
         "vct": spec["vct"],
         # `locale` is REQUIRED on a display entry. Without it a wallet fetching
         # the SD-JWT VC Type Metadata fails to parse it and shows only
@@ -315,19 +316,24 @@ SPEC
 cat > "$FIND_PY" <<'PY'
 import json, sys
 want_name, want_author = sys.argv[1], sys.argv[2]
+want_formats = sorted(json.loads(sys.argv[3])) if len(sys.argv) > 3 else None
 for c in json.load(sys.stdin):
     if c.get("name") == want_name and c.get("author") == want_author:
-        print(c.get("schemaId", ""))
-        break
+        # Same name and author but a different set of formats is NOT present:
+        # the published schema cannot be issued in the format now wanted.
+        if want_formats is None or sorted(c.get("formats") or []) == want_formats:
+            print(c.get("schemaId", ""))
+            break
 PY
 
 # create_schema <spec-json>. The spec carries name, id, author, vct, tags,
 # description, properties and required - see SCHEMA_PY above.
 create_schema() {
-  local spec="$1" name author existing body resp
+  local spec="$1" name author formats existing body resp
   name="$(printf '%s' "$spec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
   author="$(printf '%s' "$spec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["author"])')"
-  existing="$(curl -fsS "$BASE/credential-schema/oid4vci-configs" | python3 "$FIND_PY" "$name" "$author")"
+  formats="$(printf '%s' "$spec" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("formats", ["vc+sd-jwt"])))')"
+  existing="$(curl -fsS "$BASE/credential-schema/oid4vci-configs" | python3 "$FIND_PY" "$name" "$author" "$formats")"
   if [ -n "$existing" ]; then
     green "$name (author ${author##*:}) already present"
     return 0
@@ -344,6 +350,8 @@ create_schema() {
 
 SPECS="$ROOT/scripts/credential-specs.py"
 create_schema "$(python3 "$SPECS" age "$AGE_ISSUER_DID" "$VCT_SLUG")"
+# The same credential as ldp_vc (Inji Wallet, Inji SDK apps): age answers only.
+create_schema "$(python3 "$SPECS" age-w3c "$AGE_ISSUER_DID" "$VCT_SLUG")"
 
 # Iteration 02. Two credentials, two authors: the schema `author` DID is what
 # becomes the credential's `iss`, so it is what makes these two INDEPENDENT
@@ -581,11 +589,18 @@ fi
 
 # oid4vc-service reads VERIFIER_DID/ISSUER_DID and the verifier reads
 # AGE_ISSUER_DID at boot, so both need recreating now that .env has them.
-"${COMPOSE[@]}" up -d --force-recreate --no-deps \
-  oid4vc-service oid4vc-farmer oid4vc-land oid4vc-bank \
-  oid4vc-school oid4vc-college oid4vc-university \
-  oid4vc-university-vp oid4vc-employer-vp \
-  verifier age-issuer >/dev/null 2>&1 \
+#
+# RECREATE_SERVICES narrows this for a stack started with only some use cases
+# (an Age-only deployment on a shared host: `docker compose up -d nginx`).
+# Compose starts an explicitly named service even when nothing depends on it,
+# so recreating the full list there would bring up eight unused instances.
+#   RECREATE_SERVICES="oid4vc-service verifier age-issuer" scripts/bootstrap.sh
+# shellcheck disable=SC2206  # word-splitting the list is the point
+RECREATE=(${RECREATE_SERVICES:-oid4vc-service oid4vc-farmer oid4vc-land oid4vc-bank
+  oid4vc-school oid4vc-college oid4vc-university
+  oid4vc-university-vp oid4vc-employer-vp
+  verifier age-issuer})
+"${COMPOSE[@]}" up -d --force-recreate --no-deps "${RECREATE[@]}" >/dev/null 2>&1 \
   || die "could not recreate the issuer and verifier services"
 wait_for "oid4vc-service (restarted)" "$BASE/health"
 wait_for "verifier"                   "$BASE/verifier-health"
