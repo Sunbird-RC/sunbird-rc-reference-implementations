@@ -284,9 +284,9 @@ services:
       OID4VP_SIGN_REQUEST: ${OID4VP_SIGN_REQUEST:-true}
       # Refuse a presentation that discloses more than the request asked for,
       # rather than dropping the extra claim before the relying service sees it.
-      # Explicit although this is the build's default: it is a privacy guarantee
-      # the acceptance table asserts, and a reader should not have to know the
-      # default to see that it is on.
+      # Required: oid4vc-service leaves it off by default (opt-in since
+      # Sunbird-RC/sunbird-rc-core#371), and it is a privacy guarantee the
+      # acceptance table asserts.
       REJECT_UNREQUESTED_DISCLOSURES: 'true'
       VERIFIER_DID: ${VERIFIER_DID:-}
       # Final OpenID4VCI 1.0 shapes. Paradym speaks final; DRAFT13 is Inji's
@@ -364,9 +364,9 @@ services:
       OID4VP_SIGN_REQUEST: ${OID4VP_SIGN_REQUEST:-true}
       # Refuse a presentation that discloses more than the request asked for,
       # rather than dropping the extra claim before the relying service sees it.
-      # Explicit although this is the build's default: it is a privacy guarantee
-      # the acceptance table asserts, and a reader should not have to know the
-      # default to see that it is on.
+      # Required: oid4vc-service leaves it off by default (opt-in since
+      # Sunbird-RC/sunbird-rc-core#371), and it is a privacy guarantee the
+      # acceptance table asserts.
       REJECT_UNREQUESTED_DISCLOSURES: 'true'
       VERIFIER_DID: ${BANK_VERIFIER_DID:-}
       # Advertise nothing. This instance authored no schema, so with the filter on
@@ -568,9 +568,9 @@ services:
       OID4VP_SIGN_REQUEST: ${OID4VP_SIGN_REQUEST:-true}
       # Refuse a presentation that discloses more than the request asked for,
       # rather than dropping the extra claim before the relying service sees it.
-      # Explicit although this is the build's default: it is a privacy guarantee
-      # the acceptance table asserts, and a reader should not have to know the
-      # default to see that it is on.
+      # Required: oid4vc-service leaves it off by default (opt-in since
+      # Sunbird-RC/sunbird-rc-core#371), and it is a privacy guarantee the
+      # acceptance table asserts.
       REJECT_UNREQUESTED_DISCLOSURES: 'true'
       VERIFIER_DID: ${UNIVERSITY_VERIFIER_DID:-}
       # Advertise nothing: this instance authored no schema and is not an issuer.
@@ -609,9 +609,9 @@ services:
       OID4VP_SIGN_REQUEST: ${OID4VP_SIGN_REQUEST:-true}
       # Refuse a presentation that discloses more than the request asked for,
       # rather than dropping the extra claim before the relying service sees it.
-      # Explicit although this is the build's default: it is a privacy guarantee
-      # the acceptance table asserts, and a reader should not have to know the
-      # default to see that it is on.
+      # Required: oid4vc-service leaves it off by default (opt-in since
+      # Sunbird-RC/sunbird-rc-core#371), and it is a privacy guarantee the
+      # acceptance table asserts.
       REJECT_UNREQUESTED_DISCLOSURES: 'true'
       VERIFIER_DID: ${EMPLOYER_VERIFIER_DID:-}
       # Advertise nothing: this instance authored no schema and is not an issuer.
