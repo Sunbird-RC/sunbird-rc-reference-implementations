@@ -108,7 +108,7 @@
     {
       "clientId": "inji-sdk-demo",
       "name": "Inji SDK demo app (Brazil CountryImplementation)",
-      "description": "The mobile wallet. clientId is the app scheme and the redirect URIs are what the wallet actually sends — see apps/wallet/app.config.js in the wallet repo.",
+      "description": "Wallet login for apps built on the Inji SDK (authorization_code + PKCE). Needs oid4vc-service with Keycloak-as-authorization-server issuance (Sunbird-RC/sunbird-rc-core#371).",
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": true,
